@@ -1,0 +1,18 @@
+schema = 1
+project = "forebay/gc-source"
+version = "1.2.0"
+
+[modules]
+
+[sources."forebay/basekit"]
+kind = "path"
+path = "./producer"
+
+[plugins]
+path = "./plugins/gc-path.lua"
+
+[toolchains.npm]
+
+  [toolchains.npm.dependencies."forebay/basekit"]
+  version = "^5.0.0"
+  modules = []

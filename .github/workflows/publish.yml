@@ -1,0 +1,172 @@
+name: Publish
+
+# Several hosts publish one GitHub release with daukle: a draft is opened, every host uploads its
+# files, and the draft is published once all have. A failed host leaves a draft nobody can install,
+# and running the failed jobs again goes on from there.
+#
+# The caller's manifest declares [publish.github-release] and reads its token from GITHUB_TOKEN, the
+# default. The caller grants contents: write and actions: write; each job takes only what it needs.
+
+on:
+  workflow_call:
+    inputs:
+      runners:
+        description: 'JSON list of hosts, each { "runner": "ubuntu-24.04", "setup": "<bash, optional>" }; the first also opens and closes the release'
+        required: true
+        type: string
+      daukle:
+        description: 'The command that runs daukle, from the repository root'
+        required: false
+        type: string
+        default: './daukle'
+      build:
+        description: 'Space separated tasks a dry run runs: the ones publish:github-release depends on'
+        required: false
+        type: string
+        default: ''
+      dispatch:
+        description: 'Space separated workflows to start once the release is published, each owner/name:file.yml or owner/name:file.yml@ref'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Build on every host and publish nothing'
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      token:
+        description: "Only for a release or a dispatch in another repository; without it the job's own token is used"
+        required: false
+
+permissions: {}
+
+jobs:
+  dry-run:
+    if: inputs.dry_run
+    name: build (${{ matrix.host.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(inputs.runners) }}
+    runs-on: ${{ matrix.host.runner }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the host
+        if: matrix.host.setup
+        env:
+          SETUP: ${{ matrix.host.setup }}
+        run: bash -euo pipefail -c "$SETUP"
+      - name: Build
+        env:
+          DAUKLE: ${{ inputs.daukle }}
+          BUILD: ${{ inputs.build }}
+        run: |
+          [ -n "$BUILD" ] || { echo "::error::a dry run needs the input build, the tasks publish:github-release depends on"; exit 1; }
+          for task in $BUILD; do $DAUKLE "$task"; done
+
+  open:
+    if: ${{ !inputs.dry_run }}
+    runs-on: ${{ fromJSON(inputs.runners)[0].runner }}
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the host
+        if: fromJSON(inputs.runners)[0].setup
+        env:
+          SETUP: ${{ fromJSON(inputs.runners)[0].setup }}
+        run: bash -euo pipefail -c "$SETUP"
+      - name: Open the draft
+        env:
+          DAUKLE: ${{ inputs.daukle }}
+          DAUKLE_RELEASE_STEP: open
+          GITHUB_TOKEN: ${{ secrets.token || github.token }}
+        run: $DAUKLE publish github-release
+
+  upload:
+    needs: open
+    name: upload (${{ matrix.host.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(inputs.runners) }}
+    runs-on: ${{ matrix.host.runner }}
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the host
+        if: matrix.host.setup
+        env:
+          SETUP: ${{ matrix.host.setup }}
+        run: bash -euo pipefail -c "$SETUP"
+      - name: Upload this host's files
+        env:
+          DAUKLE: ${{ inputs.daukle }}
+          DAUKLE_RELEASE_STEP: upload
+          GITHUB_TOKEN: ${{ secrets.token || github.token }}
+        run: $DAUKLE publish github-release
+
+  close:
+    needs: upload
+    runs-on: ${{ fromJSON(inputs.runners)[0].runner }}
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare the host
+        if: fromJSON(inputs.runners)[0].setup
+        env:
+          SETUP: ${{ fromJSON(inputs.runners)[0].setup }}
+        run: bash -euo pipefail -c "$SETUP"
+      - name: Publish the draft
+        env:
+          DAUKLE: ${{ inputs.daukle }}
+          DAUKLE_RELEASE_STEP: close
+          GITHUB_TOKEN: ${{ secrets.token || github.token }}
+        run: $DAUKLE publish github-release
+
+  dispatch:
+    needs: close
+    if: inputs.dispatch != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Start the workflows that follow a release
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          DISPATCH: ${{ inputs.dispatch }}
+        run: |
+          set -euo pipefail
+          for target in $DISPATCH; do
+            repository=${target%%:*}
+            workflow=${target#*:}
+            case $workflow in
+              *@*) gh workflow run "${workflow%%@*}" --repo "$repository" --ref "${workflow#*@}" ;;
+              *) gh workflow run "$workflow" --repo "$repository" ;;
+            esac
+          done

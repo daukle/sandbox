@@ -1,0 +1,390 @@
+#include "config/config_lua_internal.h"
+
+#include "config/config_lua.h"
+#include "plugin/resolve.h"
+#include "lua/lua_verbs.h"
+#include "lua/luax.h"
+#include "project/derived.h"
+#include "util/error.h"
+
+#include "cJSON.h"
+#include "lauxlib.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* Every function below whose name starts with "protected_" is entered as a plain
+   C call (not a Lua call), so no lua_pcall frame is active yet: L->errorJmp is
+   NULL. Nothing may touch the Lua C API directly from such an entry point, since
+   a raw call that needs to allocate and finds the capped allocator refusing
+   throws with no protected frame and no panic handler, which vendor/lua/ldo.c
+   resolves with abort(). Each one instead pushes its own zero-upvalue C function
+   (lua_pushcfunction never allocates) and runs it under its own lua_pcall, moving
+   every raw API call inside that protected frame; the actual arguments travel
+   through a file-static context struct rather than closure upvalues, since a
+   closure with upvalues allocates on the push itself, before any protection
+   exists to catch that allocation failing. */
+
+typedef struct {
+    fr_lua_plugin_slot *slot;
+    const fr_toolchain *toolchain;
+    const char *project;
+    const char *version;
+    const char *root;
+    const fr_resolved *resolved;
+    size_t count;
+    const fr_module *modules;
+    size_t module_count;
+    fr_generated_file **out_files;
+    size_t *out_count;
+} lua_generate_context;
+
+static lua_generate_context *generate_context;
+
+/* One helper for both callbacks, because the two disagreeing is exactly the
+   defect D-115 was. */
+static void push_modules(lua_State *state, const fr_module *modules, size_t count) {
+    lua_newtable(state);
+    for (size_t index = 0; index < count; index++) {
+        lua_newtable(state);
+        lua_pushstring(state, modules[index].name);
+        lua_setfield(state, -2, "name");
+        lua_newtable(state);
+        for (size_t edge = 0; edge < modules[index].requires_count; edge++) {
+            lua_pushstring(state, modules[index].requires[edge]);
+            lua_rawseti(state, -2, (int) edge + 1);
+        }
+        lua_setfield(state, -2, "requires");
+        lua_rawseti(state, -2, (int) index + 1);
+    }
+    lua_setfield(state, -2, "modules");
+}
+
+/* Both callbacks, for the reason push_modules is shared. D-202. */
+static void push_resolving(lua_State *state) {
+    lua_pushboolean(state, fr_lua_verbs_is_resolving());
+    lua_setfield(state, -2, "resolving");
+}
+
+static int member_is_core_key(const char *key) {
+    return strcmp(key, "toolchain") == 0 || strcmp(key, "dir") == 0;
+}
+
+static int protected_toolchain_generate(lua_State *state) {
+    const lua_generate_context *context = generate_context;
+    const fr_lua_plugin_slot *slot = context->slot;
+    lua_rawgeti(state, LUA_REGISTRYINDEX, slot->callback);
+
+    lua_newtable(state);
+    lua_pushstring(state, context->project);
+    lua_setfield(state, -2, "project");
+    lua_pushstring(state, context->version);
+    lua_setfield(state, -2, "version");
+    lua_pushstring(state, context->root);
+    lua_setfield(state, -2, "root");
+
+    lua_newtable(state);
+    lua_pushstring(state, fr_lua_host_os());
+    lua_setfield(state, -2, "os");
+    lua_pushstring(state, fr_lua_host_arch());
+    lua_setfield(state, -2, "arch");
+    lua_setfield(state, -2, "host");
+
+    lua_newtable(state);
+    const cJSON *block = context->toolchain->block;
+    if (block != NULL) {
+        const cJSON *member = block->child;
+        while (member != NULL) {
+            /* dependencies already reach the plugin as their own argument, so
+               config must not also carry the raw copy; toolchain and dir are
+               core's, not the plugin's. version stays: a generated file may
+               legitimately depend on the requested version, e.g. "engines":
+               { "node": ">=20" }, and core does not parse the string to know
+               whether it is a version, a range or a codename. */
+            if (!member_is_core_key(member->string) && strcmp(member->string, "dependencies") != 0) {
+                fr_error push_err;
+                if (fr_lua_push_json(state, member, &push_err) != FR_OK) {
+                    return luaL_error(state, "%s", push_err.message);
+                }
+                lua_setfield(state, -2, member->string);
+            }
+            member = member->next;
+        }
+    }
+    lua_setfield(state, -2, "config");
+
+    lua_newtable(state);
+    for (size_t index = 0; index < context->count; index++) {
+        lua_newtable(state);
+        lua_pushstring(state, context->resolved[index].project);
+        lua_setfield(state, -2, "project");
+        lua_pushstring(state, context->resolved[index].module);
+        lua_setfield(state, -2, "module");
+        fr_error push_err;
+        if (fr_lua_push_json(state, context->resolved[index].block, &push_err) != FR_OK) {
+            return luaL_error(state, "%s", push_err.message);
+        }
+        lua_setfield(state, -2, "block");
+        lua_rawseti(state, -2, (lua_Integer) index + 1);
+    }
+    lua_setfield(state, -2, "dependencies");
+    push_modules(state, context->modules, context->module_count);
+    push_resolving(state);
+
+    /* lua_call, not lua_pcall: this already runs inside the caller's protected frame. */
+    lua_call(state, 1, 1);
+
+    if (!lua_istable(state, -1)) {
+        return luaL_error(state, "the \"%s\" plugin returned %s, expected a table",
+                          slot->capability, luaL_typename(state, -1));
+    }
+
+    size_t file_count = 0;
+    lua_pushnil(state);
+    while (lua_next(state, -2) != 0) {
+        file_count++;
+        lua_pop(state, 1);
+    }
+
+    fr_generated_file *files = NULL;
+    if (file_count > 0) {
+        files = malloc(file_count * sizeof *files);
+        if (files == NULL) {
+            return luaL_error(state, "out of memory taking the output of \"%s\"", slot->capability);
+        }
+    }
+
+    size_t written = 0;
+    lua_pushnil(state);
+    while (lua_next(state, -2) != 0) {
+        if (lua_type(state, -2) != LUA_TSTRING) {
+            fr_derived_free_files(files, written);
+            return luaL_error(state, "a generated file path must be a string");
+        }
+        const char *path = lua_tostring(state, -2);
+        if (lua_type(state, -1) != LUA_TSTRING) {
+            fr_derived_free_files(files, written);
+            return luaL_error(state, "generated file \"%s\" must be a string", path);
+        }
+        const char *text = lua_tostring(state, -1);
+
+        files[written].path = fr_dup_string(path);
+        files[written].text = fr_dup_string(text);
+        if (files[written].path == NULL || files[written].text == NULL) {
+            fr_derived_free_files(files, written + 1);
+            return luaL_error(state, "out of memory taking the output of \"%s\"", slot->capability);
+        }
+        written++;
+        lua_pop(state, 1);
+    }
+
+    *context->out_files = files;
+    *context->out_count = written;
+    return 0;
+}
+
+static int generation_is_running;
+
+int fr_lua_generation_is_running(void) {
+    return generation_is_running;
+}
+
+static int task_dispatch_depth;
+
+void fr_lua_enter_task_dispatch(void) {
+    if (task_dispatch_depth++ == 0 && fr_lua_runtime_state() != NULL) {
+        fr_lua_suspend_instruction_limit(fr_lua_runtime_state());
+    }
+}
+
+void fr_lua_leave_task_dispatch(void) {
+    if (--task_dispatch_depth == 0 && fr_lua_runtime_state() != NULL) {
+        fr_lua_resume_instruction_limit(fr_lua_runtime_state());
+    }
+}
+
+int fr_lua_task_dispatch_is_running(void) {
+    return task_dispatch_depth > 0;
+}
+
+static const char *task_cwd;
+
+const char *fr_lua_task_cwd(void) {
+    return task_cwd;
+}
+
+static const char *task_generated_dir;
+
+const char *fr_lua_task_generated_dir(void) {
+    return task_generated_dir;
+}
+
+void fr_lua_set_task_generated_dir(const char *directory) {
+    task_generated_dir = directory;
+}
+
+void fr_lua_set_task_cwd(const char *directory) {
+    task_cwd = directory;
+}
+
+int fr_lua_dispatch_toolchain_generate(void *state, const fr_toolchain *toolchain, const char *project,
+                                  const char *version, const char *root,
+                                  const fr_resolved *resolved, size_t count,
+                                  const fr_module *modules, size_t module_count,
+                                  fr_generated_file **out_files, size_t *out_count, fr_error *err) {
+    int top = lua_gettop(fr_lua_runtime_state());
+    lua_generate_context context = { state, toolchain, project, version, root,
+                                     resolved, count, modules, module_count,
+                                     out_files, out_count };
+    generate_context = &context;
+    fr_lua_verbs_set_declared_env(
+        (const char *const *) ((const fr_lua_plugin_slot *) state)->env,
+        ((const fr_lua_plugin_slot *) state)->env_count);
+    lua_pushcfunction(fr_lua_runtime_state(), protected_toolchain_generate);
+    generation_is_running = 1;
+    int status = lua_pcall(fr_lua_runtime_state(), 0, 0, 0);
+    generation_is_running = 0;
+    generate_context = NULL;
+    fr_lua_verbs_set_declared_env(NULL, 0);
+
+    if (status != LUA_OK) {
+        fr_error_set(err, "%s", fr_lua_error_text(fr_lua_runtime_state()));
+        lua_settop(fr_lua_runtime_state(), top);
+        return FR_ERR;
+    }
+    lua_settop(fr_lua_runtime_state(), top);
+    return FR_OK;
+}
+
+typedef struct {
+    fr_lua_plugin_slot *slot;
+    const fr_task_run_context *context;
+} lua_task_context;
+
+static lua_task_context *task_context;
+
+static int protected_task_run(lua_State *state) {
+    const lua_task_context *wrapper = task_context;
+    const fr_task_run_context *context = wrapper->context;
+    lua_rawgeti(state, LUA_REGISTRYINDEX, wrapper->slot->callback);
+
+    lua_newtable(state);
+    lua_pushstring(state, context->name);
+    lua_setfield(state, -2, "name");
+    lua_pushstring(state, context->project);
+    lua_setfield(state, -2, "project");
+    lua_pushstring(state, context->version);
+    lua_setfield(state, -2, "version");
+    lua_pushstring(state, context->root);
+    lua_setfield(state, -2, "root");
+
+    lua_newtable(state);
+    lua_pushstring(state, fr_lua_host_os());
+    lua_setfield(state, -2, "os");
+    lua_pushstring(state, fr_lua_host_arch());
+    lua_setfield(state, -2, "arch");
+    lua_setfield(state, -2, "host");
+
+    lua_newtable(state);
+    lua_pushstring(state, context->toolchain->name);
+    lua_setfield(state, -2, "name");
+    if (context->toolchain->version != NULL) {
+        lua_pushstring(state, context->toolchain->version);
+        lua_setfield(state, -2, "version");
+    }
+    lua_newtable(state);
+    const cJSON *block = context->toolchain->block;
+    if (block != NULL) {
+        const cJSON *member = block->child;
+        while (member != NULL) {
+            if (!member_is_core_key(member->string) && strcmp(member->string, "version") != 0 &&
+                strcmp(member->string, "dependencies") != 0) {
+                fr_error push_err;
+                if (fr_lua_push_json(state, member, &push_err) != FR_OK) {
+                    return luaL_error(state, "%s", push_err.message);
+                }
+                lua_setfield(state, -2, member->string);
+            }
+            member = member->next;
+        }
+    }
+    lua_setfield(state, -2, "config");
+    lua_newtable(state);
+    for (size_t index = 0; index < context->resolved_count; index++) {
+        lua_newtable(state);
+        lua_pushstring(state, context->resolved[index].project);
+        lua_setfield(state, -2, "project");
+        lua_pushstring(state, context->resolved[index].module);
+        lua_setfield(state, -2, "module");
+        fr_error push_err;
+        if (fr_lua_push_json(state, context->resolved[index].block, &push_err) != FR_OK) {
+            return luaL_error(state, "%s", push_err.message);
+        }
+        lua_setfield(state, -2, "block");
+        lua_rawseti(state, -2, (lua_Integer) index + 1);
+    }
+    lua_setfield(state, -2, "dependencies");
+    lua_setfield(state, -2, "toolchain");
+    push_modules(state, context->modules, context->module_count);
+    push_resolving(state);
+
+    if (context->publish != NULL) {
+        lua_newtable(state);
+        lua_pushstring(state, context->publish->name);
+        lua_setfield(state, -2, "name");
+
+        lua_newtable(state);
+        const cJSON *member = context->publish->block != NULL
+            ? context->publish->block->child : NULL;
+        while (member != NULL) {
+            if (strcmp(member->string, "from") != 0) {
+                fr_error push_err;
+                if (fr_lua_push_json(state, member, &push_err) != FR_OK) {
+                    return luaL_error(state, "%s", push_err.message);
+                }
+                lua_setfield(state, -2, member->string);
+            }
+            member = member->next;
+        }
+        lua_setfield(state, -2, "config");
+        lua_setfield(state, -2, "publish");
+    }
+
+    /* lua_call, not lua_pcall: this already runs inside the caller's protected frame. */
+    lua_call(state, 1, 0);
+    return 0;
+}
+
+/* @implNote what a run replaces is put back when it ends, not cleared: daukle.run_task starts
+   one inside another, and the outer task carries on afterwards. */
+int fr_lua_dispatch_task_run(void *state, const fr_task_run_context *context, fr_error *err) {
+    int top = lua_gettop(fr_lua_runtime_state());
+    lua_task_context *outer_context = task_context;
+    const char *outer_cwd = task_cwd, *outer_generated_dir = task_generated_dir;
+    const char *const *outer_env;
+    size_t outer_env_count;
+    fr_lua_verbs_declared_env(&outer_env, &outer_env_count);
+    lua_task_context wrapper = { state, context };
+    task_context = &wrapper;
+    fr_lua_verbs_set_declared_env(
+        (const char *const *) ((const fr_lua_plugin_slot *) state)->env,
+        ((const fr_lua_plugin_slot *) state)->env_count);
+    fr_lua_set_task_cwd(context->derived_dir_relative);
+    fr_lua_set_task_generated_dir(context->generated_dir_relative);
+    lua_pushcfunction(fr_lua_runtime_state(), protected_task_run);
+    fr_lua_enter_task_dispatch();
+    int status = lua_pcall(fr_lua_runtime_state(), 0, 0, 0);
+    fr_lua_leave_task_dispatch();
+    fr_lua_set_task_generated_dir(outer_generated_dir);
+    fr_lua_set_task_cwd(outer_cwd);
+    task_context = outer_context;
+    fr_lua_verbs_set_declared_env(outer_env, outer_env_count);
+
+    if (status != LUA_OK) {
+        fr_error_set(err, "%s", fr_lua_error_text(fr_lua_runtime_state()));
+        lua_settop(fr_lua_runtime_state(), top);
+        return FR_ERR;
+    }
+    lua_settop(fr_lua_runtime_state(), top);
+    return FR_OK;
+}

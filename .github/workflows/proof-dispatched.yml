@@ -1,0 +1,12 @@
+name: Proof dispatched
+on:
+  push:
+    branches: [three-hosts-proof]
+  workflow_dispatch:
+permissions: {}
+jobs:
+  note:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "started by $GITHUB_ACTOR"

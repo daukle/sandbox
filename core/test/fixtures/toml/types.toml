@@ -1,0 +1,23 @@
+# a comment, which json cannot hold
+name = "daukle"
+count = 3
+ratio = 1.5
+enabled = true
+tags = ["a", "b"]
+empty_array = []
+offset_date_time = 2024-03-15T13:45:30+02:00
+local_date = 2024-03-15
+local_time = 13:45:30
+local_date_time_ms = 2024-03-15T13:45:30.250
+timestamps = [2024-03-15T13:45:30+02:00, 2024-03-15]
+
+[nested]
+key = "value"
+
+[empty_table]
+
+[[rows]]
+id = "first"
+
+[[rows]]
+id = "second"

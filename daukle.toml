@@ -1,0 +1,21 @@
+schema = 1
+project = "daukle/sandbox"
+version = "1.0.0"
+
+[modules]
+
+[toolchains.fixture]
+
+[publish.github-release]
+from = "fixture"
+repo = "daukle/sandbox"
+tag = "@TAG@"
+files = ["greeter-{os}-{arch}.txt"]
+once = ["../../../daukle.toml"]
+
+[tasks."publish:github-release"]
+dependsOn = ["fixture:pack"]
+
+[plugins]
+toolchain = "./toolchain.lua"
+github = "./plugin"

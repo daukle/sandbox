@@ -1,0 +1,321 @@
+#include "archive/unpack.h"
+#include "archive/unpack_internal.h"
+
+#include "util/error.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+/* Present since Windows 10 build 14972 but absent from older SDK headers, and
+   a build that quietly dropped it would create no link and copy everything. */
+#ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
+
+/* @implNote max_total_bytes was 1 GiB and refused the largest archive daukle
+   actually provisions: xpack clang 21.1.8-1 for win32-x64 expands to 1.353 GiB
+   over 9881 members, measured from its published central directory. The other
+   three rows of that toolchain fit (linux 0.679, macos 0.317 and 0.307 GiB),
+   so the bound was red on one platform only. 2 GiB is the next power of two
+   above the measured largest, and a bound raised to fit a real archive should
+   be raised against a measurement rather than to a round number. D-54. */
+const fr_unpack_limits FR_UNPACK_DEFAULTS = {
+    .max_total_bytes = 2u * 1024u * 1024u * 1024u,
+    .max_members = 262144u,
+    .max_member_bytes = 256u * 1024u * 1024u,
+    .max_path_length = 1024u,
+};
+
+/* Insert-only open addressing, because a linear scan over a toolchain's tens of
+   thousands of members is quadratic where the duplicate rule is not. */
+typedef struct {
+    char **slots;
+    size_t mask;
+    size_t count;
+} name_set;
+
+static unsigned long long name_hash(const char *name) {
+    unsigned long long hash = 14695981039346656037ull;
+    for (const unsigned char *cursor = (const unsigned char *) name; *cursor != '\0'; cursor++) {
+        hash ^= *cursor;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+static int name_set_grow(name_set *set) {
+    size_t capacity = set->slots == NULL ? 64 : (set->mask + 1) * 2;
+    char **slots = calloc(capacity, sizeof *slots);
+    if (slots == NULL) return 0;
+
+    size_t mask = capacity - 1;
+    for (size_t index = 0; set->slots != NULL && index <= set->mask; index++) {
+        char *existing = set->slots[index];
+        if (existing == NULL) continue;
+        size_t target = (size_t) name_hash(existing) & mask;
+        while (slots[target] != NULL) target = (target + 1) & mask;
+        slots[target] = existing;
+    }
+
+    free(set->slots);
+    set->slots = slots;
+    set->mask = mask;
+    return 1;
+}
+
+/* 1 added, 0 already there, -1 out of memory. */
+static int name_set_add(name_set *set, const char *name) {
+    if (set->slots == NULL || (set->count + 1) * 4 > (set->mask + 1) * 3) {
+        if (!name_set_grow(set)) return -1;
+    }
+
+    size_t index = (size_t) name_hash(name) & set->mask;
+    while (set->slots[index] != NULL) {
+        if (strcmp(set->slots[index], name) == 0) return 0;
+        index = (index + 1) & set->mask;
+    }
+
+    size_t length = strlen(name);
+    char *copy = malloc(length + 1);
+    if (copy == NULL) return -1;
+    memcpy(copy, name, length + 1);
+
+    set->slots[index] = copy;
+    set->count++;
+    return 1;
+}
+
+static int name_set_contains(const name_set *set, const char *name) {
+    if (set->slots == NULL) return 0;
+
+    size_t index = (size_t) name_hash(name) & set->mask;
+    while (set->slots[index] != NULL) {
+        if (strcmp(set->slots[index], name) == 0) return 1;
+        index = (index + 1) & set->mask;
+    }
+    return 0;
+}
+
+static void name_set_free(name_set *set) {
+    for (size_t index = 0; set->slots != NULL && index <= set->mask; index++) {
+        free(set->slots[index]);
+    }
+    free(set->slots);
+}
+
+static int refuse_unwritable_name(const fr_archive_member *member,
+                                  const fr_unpack_limits *limits, name_set *seen, fr_error *err) {
+    if (!fr_unpack_name_is_safe(member->name)) {
+        fr_error_set(err, "the member \"%s\" would be written outside the destination",
+                     member->name);
+        return FR_ERR;
+    }
+    if (strlen(member->name) > limits->max_path_length) {
+        fr_error_set(err, "the member \"%s\" is longer than the %zu byte limit", member->name,
+                     limits->max_path_length);
+        return FR_ERR;
+    }
+
+    int added = name_set_add(seen, member->name);
+    if (added < 0) {
+        fr_error_set(err, "out of memory while unpacking \"%s\"", member->name);
+        return FR_ERR;
+    }
+    if (added == 0) {
+        fr_error_set(err, "the archive names \"%s\" twice", member->name);
+        return FR_ERR;
+    }
+    return FR_OK;
+}
+
+/* @implNote The lexical target check is judged per member, but an earlier
+   symlink changes what a later member's path MEANS: "a/b" -> ".." is contained
+   on its own, and "a/b/c/evil" written through it is not. Every link daukle
+   creates is recorded here and no member may be reached through one, which
+   closes the chain the per-member check cannot see. A fresh temporary tree with
+   a single writer makes the record complete and unraceable. The name is
+   recorded on Windows too, where no link is created, so the refusal is the same
+   sentence on both platforms rather than one the host happens to provide. */
+static int refuse_reaching_through_a_link(const char *name, const name_set *links,
+                                          fr_error *err) {
+    char prefix[UNPACK_MAX_NATIVE];
+    size_t length = strlen(name);
+    if (length >= sizeof prefix) {
+        fr_error_set(err, "the member \"%s\" is too long to check against the links already"
+                          " created", name);
+        return FR_ERR;
+    }
+    memcpy(prefix, name, length + 1);
+
+    for (size_t index = 0; index < length; index++) {
+        if (prefix[index] != '/') continue;
+
+        prefix[index] = '\0';
+        int through_a_link = name_set_contains(links, prefix);
+        prefix[index] = '/';
+        if (through_a_link) {
+            fr_error_set(err, "the member \"%s\" would be written through the symlink \"%.*s\"",
+                         name, (int) index, name);
+            return FR_ERR;
+        }
+    }
+    return FR_OK;
+}
+
+/* A member name may carry the one trailing separator the name check allows,
+   and an ancestor prefix never does, so it is stripped before recording. */
+static int record_link(const char *name, name_set *links, fr_error *err) {
+    char trimmed[UNPACK_MAX_NATIVE];
+    size_t length = strlen(name);
+    while (length > 0 && name[length - 1] == '/') length--;
+    if (length == 0 || length >= sizeof trimmed) {
+        fr_error_set(err, "the symlink member \"%s\" cannot be recorded", name);
+        return FR_ERR;
+    }
+
+    memcpy(trimmed, name, length);
+    trimmed[length] = '\0';
+    if (name_set_add(links, trimmed) < 0) {
+        fr_error_set(err, "out of memory while unpacking \"%s\"", name);
+        return FR_ERR;
+    }
+    return FR_OK;
+}
+
+static int refuse_oversized_member(const fr_archive_member *member,
+                                   const fr_unpack_limits *limits, size_t *total, fr_error *err) {
+    if (member->payload_length > limits->max_member_bytes) {
+        fr_error_set(err, "the member \"%s\" is larger than the %zu byte limit", member->name,
+                     limits->max_member_bytes);
+        return FR_ERR;
+    }
+    if (member->payload_length > limits->max_total_bytes - *total) {
+        fr_error_set(err, "the archive expands past the %zu byte limit", limits->max_total_bytes);
+        return FR_ERR;
+    }
+
+    *total += member->payload_length;
+    return FR_OK;
+}
+
+static int write_directory_member(const fr_archive_member *member, const native_root *root,
+                                  fr_unpack_report *report, fr_error *err) {
+    char native[UNPACK_MAX_NATIVE];
+    if (fr_unpack_join_under_root(root, member->name, native, sizeof native, err) != FR_OK) return FR_ERR;
+
+    size_t length = strlen(native);
+    while (length > root->length + 1 && native[length - 1] == NATIVE_SEPARATOR) {
+        native[--length] = '\0';
+    }
+    return fr_unpack_make_directory_tree(native, root->length, member->name, report, err);
+}
+
+static int write_file_member(const fr_archive_member *member, const native_root *root,
+                             fr_unpack_report *report, fr_error *err) {
+    char native[UNPACK_MAX_NATIVE];
+    if (fr_unpack_join_under_root(root, member->name, native, sizeof native, err) != FR_OK) return FR_ERR;
+
+    if (fr_unpack_make_parent_directories(native, root->length, member->name, report, err) != FR_OK) {
+        return FR_ERR;
+    }
+    if (fr_unpack_write_file_bytes(native, member->bytes, member->length, member->name, err) != FR_OK) {
+        return FR_ERR;
+    }
+    if (fr_unpack_apply_permissions(native, member, err) != FR_OK) return FR_ERR;
+
+    report->files_written++;
+    return FR_OK;
+}
+
+static int write_member(const fr_archive_member *member, const native_root *root,
+                        const fr_unpack_limits *limits, name_set *seen, name_set *links,
+                        deferred_links *deferred, size_t *total, fr_unpack_report *report,
+                        fr_error *err) {
+    if (refuse_unwritable_name(member, limits, seen, err) != FR_OK) return FR_ERR;
+    if (refuse_reaching_through_a_link(member->name, links, err) != FR_OK) return FR_ERR;
+    /* Counted before the kind is looked at, because the reader has already
+       consumed (and for a .tar.gz inflated) the payload of every kind, so a
+       ceiling that skipped a directory member would not bound the expansion it
+       claims to. */
+    if (refuse_oversized_member(member, limits, total, err) != FR_OK) return FR_ERR;
+
+    if (member->kind == FR_MEMBER_SYMLINK) {
+        if (fr_unpack_write_symlink_member(member, root, deferred, report, err) != FR_OK) return FR_ERR;
+        return record_link(member->name, links, err);
+    }
+    if (member->kind == FR_MEMBER_DIRECTORY) {
+        return write_directory_member(member, root, report, err);
+    }
+
+    /* Regular files only: a setgid directory is routine in a tarball made on
+       macOS or BSD, and apply_permissions never carries an archive's mode
+       across anyway. */
+    if (member->setuid) {
+        fr_error_set(err, "the member \"%s\" carries a setuid or setgid bit", member->name);
+        return FR_ERR;
+    }
+    return write_file_member(member, root, report, err);
+}
+
+int fr_unpack(fr_archive *archive, const char *destination, const fr_unpack_limits *limits,
+              fr_unpack_report *report, fr_error *err) {
+    fr_unpack_report discarded;
+    if (report == NULL) report = &discarded;
+    memset(report, 0, sizeof *report);
+    if (limits == NULL) limits = &FR_UNPACK_DEFAULTS;
+
+    native_root root;
+    if (fr_unpack_native_root_of(destination, &root, err) != FR_OK) return FR_ERR;
+
+    name_set seen;
+    memset(&seen, 0, sizeof seen);
+    name_set links;
+    memset(&links, 0, sizeof links);
+    deferred_links deferred;
+    memset(&deferred, 0, sizeof deferred);
+
+    size_t members = 0;
+    size_t total = 0;
+    int result = FR_OK;
+    for (;;) {
+        const fr_archive_member *member = NULL;
+        if (fr_archive_next(archive, &member, err) != FR_OK) {
+            result = FR_ERR;
+            break;
+        }
+        if (member == NULL) break;
+
+        if (members >= limits->max_members) {
+            fr_error_set(err, "the archive holds more than %zu members", limits->max_members);
+            result = FR_ERR;
+            break;
+        }
+        members++;
+
+        result = write_member(member, &root, limits, &seen, &links, &deferred, &total, report,
+                              err);
+        if (result != FR_OK) break;
+    }
+
+    /* Only once the stream ended cleanly: a half-read archive's links would be
+       resolved against a tree that is missing the members still to come, and
+       every one of them would be reported unresolved for a reason that is not
+       the archive's. */
+    if (result == FR_OK) {
+        result = fr_unpack_restore_deferred_links(&deferred, &root, limits, &total, report, err);
+    }
+
+    fr_unpack_deferred_links_free(&deferred);
+    name_set_free(&seen);
+    name_set_free(&links);
+    return result;
+}

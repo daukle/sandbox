@@ -1,0 +1,11 @@
+schema = 1
+project = "forebay/plugin-error"
+version = "1.0.0"
+
+[modules]
+[sources]
+
+[plugins]
+erroring = "./plugins/erroring.lua"
+
+[toolchains.erroring]

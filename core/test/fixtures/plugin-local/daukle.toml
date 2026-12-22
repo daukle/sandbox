@@ -1,0 +1,19 @@
+schema = 1
+project = "forebay/local-plugin"
+version = "1.0.0"
+
+[modules]
+
+[sources."forebay/basekit"]
+kind = "path"
+path = "./producer"
+
+[plugins]
+hello = "./plugins/hello.lua"
+path = "./plugins/path.lua"
+
+[toolchains.hello]
+
+  [toolchains.hello.dependencies."forebay/basekit"]
+  version = "^5.0.0"
+  modules = ["ir"]

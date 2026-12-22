@@ -1,0 +1,7 @@
+#!/bin/sh
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for built in "$here/core/build/daukle" "$here/core/build/Release/daukle.exe" "$here/bin/daukle" "$here/bin/daukle.exe"; do
+  [ -f "$built" ] && exec "$built" "$@"
+done
+echo "no daukle was built" >&2
+exit 1

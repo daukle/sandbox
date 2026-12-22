@@ -1,0 +1,41 @@
+name: Proof publish
+on:
+  push:
+    branches: [three-hosts-proof]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: 'The release number'
+        required: true
+      fail:
+        description: 'Make the macOS host fail'
+        type: boolean
+      dry_run:
+        type: boolean
+permissions: {}
+jobs:
+  hosts:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    outputs: { runners: "${{ steps.list.outputs.runners }}" }
+    steps:
+      - id: list
+        env:
+          NUMBER: ${{ inputs.number }}
+          FAIL: ${{ inputs.fail && 'yes' || 'no' }}
+        run: |
+          jq -cn --arg n "$NUMBER" --arg fail "$FAIL" '
+            "set -e; sed -i.bak s/@TAG@/three-hosts-proof-\($n)/ daukle.toml; chmod +x daukle; sh build-core.sh" as $build
+            | [ { runner: "ubuntu-24.04", setup: "sudo apt-get update -q; sudo apt-get install -qy libcurl4-openssl-dev; \($build)" },
+                { runner: "windows-2022", setup: $build },
+                { runner: "macos-15", setup: "\($build); echo PROOF_FAIL=\($fail) >> $GITHUB_ENV" } ]
+            | "runners=" + tojson' -r >> "$GITHUB_OUTPUT"
+  publish:
+    needs: hosts
+    permissions: { contents: write, actions: write }
+    uses: ./.github/workflows/publish.yml
+    with:
+      runners: ${{ needs.hosts.outputs.runners }}
+      build: 'fixture:pack'
+      dispatch: 'daukle/sandbox:proof-dispatched.yml@three-hosts-proof'
+      dry_run: ${{ inputs.dry_run }}

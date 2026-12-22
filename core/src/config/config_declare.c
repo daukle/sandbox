@@ -1,0 +1,397 @@
+#include "config/config_lua_internal.h"
+
+#include "config/config_lua.h"
+#include "lua/lua_modules.h"
+#include "lua/lua_verbs.h"
+#include "lua/luax.h"
+#include "plugin/plugins.h"
+
+#include "lauxlib.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* @implNote a released slot keeps whatever the declaration that used its index
+   left in it, so every site that takes one zeroes it first: otherwise a
+   source reusing a task's index inherits that task's part_of and depends_on,
+   and fr_lua_runtime_shutdown frees them a second time. */
+/* Each slot is its own allocation: a registered plugin keeps a pointer to its
+   slot as its state, so growing this table must not move one. */
+static fr_lua_plugin_slot **plugin_slots;
+static size_t plugin_slot_capacity;
+static size_t plugin_slots_allocated;
+static size_t plugin_slot_count;
+static fr_registry *registering_into;
+
+fr_lua_plugin_slot *fr_lua_declare_slot_for(const char *capability) {
+    for (size_t index = 0; index < plugin_slot_count; index++) {
+        if (strcmp(plugin_slots[index]->capability, capability) == 0) return plugin_slots[index];
+    }
+    return NULL;
+}
+
+/* Returns 0 with *out set, or does not return at all: every failure below is
+   raised, not reported. Callers still check, because the 0-on-success return
+   would otherwise invite a dereference that only longjmp keeps safe. */
+int fr_lua_declare_take_slot(lua_State *state, const char *prefix, const char *field,
+                             fr_lua_plugin_slot **out) {
+    lua_getfield(state, 1, "name");
+    const char *name = lua_tostring(state, -1);
+    if (name == NULL) return luaL_error(state, "a %s needs a name", prefix);
+
+    char capability[128];
+    int written = snprintf(capability, sizeof capability, "%s%s", prefix, name);
+    if (written < 0 || (size_t) written >= sizeof capability) {
+        return luaL_error(state, "the plugin name \"%s\" is too long", name);
+    }
+    lua_pop(state, 1);
+
+    if (fr_lua_declare_slot_for(capability) != NULL) {
+        return luaL_error(state, "\"%s\" is declared twice", capability);
+    }
+
+    fr_lua_plugin_slot *slot = fr_lua_declare_next_slot();
+    if (slot == NULL) return luaL_error(state, "out of memory recording a declaration");
+    memset(slot, 0, sizeof *slot);
+    size_t length = strlen(capability) + 1;
+    slot->capability = malloc(length);
+    if (slot->capability == NULL) return luaL_error(state, "out of memory");
+    memcpy(slot->capability, capability, length);
+    if (fr_lua_verbs_copy_declared_env(&slot->env, &slot->env_count) != 0) {
+        free(slot->capability);
+        slot->capability = NULL;
+        return luaL_error(state, "out of memory recording env for \"%s\"", capability);
+    }
+
+    lua_getfield(state, 1, field);
+    if (!lua_isfunction(state, -1)) {
+        free(slot->capability);
+        return luaL_error(state, "\"%s\" needs a %s function", capability, field);
+    }
+    slot->callback = luaL_ref(state, LUA_REGISTRYINDEX);
+    plugin_slot_count++;
+    *out = slot;
+    return 0;
+}
+
+/* The most recently declared resolver's resolve callback. Unlike
+   chunk_declared_resolver and chunk_declared_other below, this is not cleared
+   per chunk: it must outlive the chunk that declared it, since
+   fr_lua_resolver_call runs later, after the chunk that declared it has
+   finished running. It is released by fr_lua_runtime_shutdown and replaced
+   whenever a later chunk declares another resolver. */
+static int resolver_callback = LUA_NOREF;
+/* Copied rather than borrowed for the same reason a slot copies it: the
+   declaration is freed when the load ends and a resolver runs long after. */
+static char **resolver_env;
+static size_t resolver_env_count;
+static int chunk_declared_resolver;
+static int chunk_declared_other;
+
+/* Whether the chunk fr_lua_plugin_load most recently ran declared a resolver
+   and was itself accepted. Unlike resolver_callback, this does not survive a
+   chunk that declared one and then failed: fr_lua_plugin_load sets it once
+   the chunk's outcome (and any rollback of resolver_callback) is known, so it
+   never reports true for a declaration that was rolled back, and never
+   reports true for an earlier, unrelated chunk. */
+static int resolver_declared;
+
+/* Whether the chunk now running was acquired AS a resolver, which is the only
+   way a resolver may be declared. Without it any plugin chunk could call
+   daukle.resolver and replace the callback a later, memoized entry resolves
+   through, so an unpinned plugin would decide where a pinned resolver's
+   plugins come from: the pin a resolver is required to carry governs the
+   whole acquisition path only if nothing else can install one. */
+static int acquiring_resolver;
+
+void fr_lua_set_acquiring_resolver(int acquiring) {
+    acquiring_resolver = acquiring;
+}
+
+static int lua_declare_language(lua_State *state) {
+    return luaL_error(state, "daukle.language was removed with adopted mode in daukle 0.19.0;"
+                      " a plugin generates every file it needs from the manifest instead");
+}
+
+static int lua_declare_source(lua_State *state) {
+    if (chunk_declared_resolver) {
+        return luaL_error(state, "a resolver chunk declares only a resolver");
+    }
+    chunk_declared_other = 1;
+    luaL_checktype(state, 1, LUA_TTABLE);
+    fr_lua_plugin_slot *slot = NULL;
+    if (fr_lua_declare_take_slot(state, "daukle.source/", "load", &slot) != 0 || slot == NULL) {
+        return luaL_error(state, "a source plugin could not be declared");
+    }
+
+    fr_source_plugin plugin = { slot->capability, fr_lua_dispatch_source_load, slot };
+    fr_error err;
+    if (fr_registry_add_source(registering_into, &plugin, &err) != FR_OK) {
+        return luaL_error(state, "%s", err.message);
+    }
+    return 0;
+}
+
+static int lua_declare_resolver(lua_State *state) {
+    if (!acquiring_resolver) {
+        return luaL_error(state, "a resolver may only be declared by a chunk acquired as a"
+                                 " resolver, which this one was not");
+    }
+    if (fr_lua_verbs_env_declared_exec()) {
+        return luaL_error(state, "daukle.exec is available only to a toolchain, publisher or migrator plugin");
+    }
+    if (fr_lua_verbs_env_declared_tool()) {
+        return luaL_error(state, "a resolver may not start a process, so it may not declare"
+                                 " daukle.tool");
+    }
+    if (fr_lua_verbs_env_declared_provision()) {
+        return luaL_error(state, "daukle.provision is available only to a toolchain, publisher or migrator plugin");
+    }
+    luaL_checktype(state, 1, LUA_TTABLE);
+    if (chunk_declared_other || chunk_declared_resolver) {
+        return luaL_error(state, "a resolver chunk declares only a resolver");
+    }
+
+    fr_lua_raw_getfield(state, 1, "resolve");
+    if (!lua_isfunction(state, -1)) {
+        return luaL_error(state, "a resolver needs a resolve function");
+    }
+    if (resolver_callback != LUA_NOREF) luaL_unref(state, LUA_REGISTRYINDEX, resolver_callback);
+    resolver_callback = luaL_ref(state, LUA_REGISTRYINDEX);
+    for (size_t index = 0; index < resolver_env_count; index++) free(resolver_env[index]);
+    free(resolver_env);
+    resolver_env = NULL;
+    resolver_env_count = 0;
+    if (fr_lua_verbs_copy_declared_env(&resolver_env, &resolver_env_count) != 0) {
+        return luaL_error(state, "out of memory recording env for the resolver");
+    }
+    chunk_declared_resolver = 1;
+    return 0;
+}
+
+int fr_lua_resolver_declared(void) {
+    return resolver_declared;
+}
+
+/* Which toolchains the chunk now running has declared, so that a task naming
+   "<toolchain>:" can be checked against them. Reset per chunk in
+   fr_lua_plugin_load. The check runs at declaration, so a plugin must declare
+   a toolchain before the tasks that name it. */
+#define FR_LUA_MAX_CHUNK_TOOLCHAINS 8
+static char *chunk_toolchains[FR_LUA_MAX_CHUNK_TOOLCHAINS];
+static size_t chunk_toolchain_count;
+static size_t chunk_publisher_count;
+
+static void chunk_toolchains_clear(void) {
+    for (size_t index = 0; index < chunk_toolchain_count; index++) free(chunk_toolchains[index]);
+    chunk_toolchain_count = 0;
+}
+
+/* resolver_callback is deliberately excluded here; see its own comment. */
+static void chunk_state_clear(void) {
+    chunk_toolchains_clear();
+    chunk_declared_resolver = 0;
+    chunk_declared_other = 0;
+    chunk_publisher_count = 0;
+}
+
+int fr_lua_declare_chunk_declares_toolchain(const char *name, size_t length) {
+    for (size_t index = 0; index < chunk_toolchain_count; index++) {
+        if (strlen(chunk_toolchains[index]) == length
+            && strncmp(chunk_toolchains[index], name, length) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int lua_declare_toolchain(lua_State *state) {
+    if (chunk_declared_resolver) {
+        return luaL_error(state, "a resolver chunk declares only a resolver");
+    }
+    chunk_declared_other = 1;
+    luaL_checktype(state, 1, LUA_TTABLE);
+    fr_lua_plugin_slot *slot = NULL;
+    if (fr_lua_declare_take_slot(state, "daukle.toolchain/", "generate", &slot) != 0 || slot == NULL) {
+        return luaL_error(state, "a toolchain plugin could not be declared");
+    }
+
+    if (chunk_toolchain_count == FR_LUA_MAX_CHUNK_TOOLCHAINS) {
+        return luaL_error(state, "a plugin chunk may declare at most %d toolchains",
+                          FR_LUA_MAX_CHUNK_TOOLCHAINS);
+    }
+
+    fr_lua_raw_getfield(state, 1, "name");
+    const char *toolchain_name = lua_tostring(state, -1);
+    if (toolchain_name == NULL) return luaL_error(state, "a toolchain needs a name");
+    chunk_toolchains[chunk_toolchain_count] = fr_dup_string(toolchain_name);
+    lua_pop(state, 1);
+    if (chunk_toolchains[chunk_toolchain_count] == NULL) return luaL_error(state, "out of memory");
+    chunk_toolchain_count++;
+
+    fr_toolchain_plugin plugin = { slot->capability, fr_lua_dispatch_toolchain_generate, slot };
+    fr_error err;
+    if (fr_registry_add_toolchain(registering_into, &plugin, &err) != FR_OK) {
+        return luaL_error(state, "%s", err.message);
+    }
+    return 0;
+}
+
+int fr_lua_declare_chunk_declared_resolver(void) {
+    return chunk_declared_resolver;
+}
+
+void fr_lua_declare_mark_chunk_other(void) {
+    chunk_declared_other = 1;
+}
+
+size_t fr_lua_declare_chunk_toolchain_count(void) {
+    return chunk_toolchain_count;
+}
+
+size_t fr_lua_declare_chunk_publisher_count(void) {
+    return chunk_publisher_count;
+}
+
+void fr_lua_declare_count_publisher(void) {
+    chunk_publisher_count++;
+}
+
+static int reserve_slot_table(void) {
+    if (plugin_slots_allocated < plugin_slot_capacity) return 0;
+    size_t capacity = plugin_slot_capacity == 0 ? FR_LUA_FIRST_PLUGIN_CAPACITY : plugin_slot_capacity * 2;
+    fr_lua_plugin_slot **slots = realloc(plugin_slots, capacity * sizeof *slots);
+    if (slots == NULL) return -1;
+    plugin_slots = slots;
+    plugin_slot_capacity = capacity;
+    return 0;
+}
+
+/* The slot the next declaration fills, or NULL when out of memory. It is not
+   counted until fr_lua_declare_count_slot, so a declaration that raises first
+   leaves nothing for the shutdown loop to free twice. */
+fr_lua_plugin_slot *fr_lua_declare_next_slot(void) {
+    if (plugin_slot_count < plugin_slots_allocated) return plugin_slots[plugin_slot_count];
+    if (reserve_slot_table() != 0) return NULL;
+    fr_lua_plugin_slot *slot = calloc(1, sizeof *slot);
+    if (slot == NULL) return NULL;
+    plugin_slots[plugin_slots_allocated++] = slot;
+    return slot;
+}
+
+void fr_lua_declare_count_slot(void) {
+    plugin_slot_count++;
+}
+
+void fr_lua_verbs_install_registration(lua_State *state) {
+    lua_pushcfunction(state, fr_lua_verbs_require_function());
+    lua_setfield(state, -2, "require");
+    lua_pushcfunction(state, lua_declare_language);
+    lua_setfield(state, -2, "language");
+    lua_pushcfunction(state, lua_declare_source);
+    lua_setfield(state, -2, "source");
+    lua_pushcfunction(state, lua_declare_toolchain);
+    lua_setfield(state, -2, "toolchain");
+    lua_pushcfunction(state, fr_lua_declare_task);
+    lua_setfield(state, -2, "task");
+    lua_pushcfunction(state, fr_lua_declare_publisher);
+    lua_setfield(state, -2, "publisher");
+    lua_pushcfunction(state, lua_declare_resolver);
+    lua_setfield(state, -2, "resolver");
+    lua_pushcfunction(state, fr_lua_declare_plugin);
+    lua_setfield(state, -2, "plugin");
+    lua_pushcfunction(state, fr_lua_declare_migrator);
+    lua_setfield(state, -2, "migrator");
+    lua_pushcfunction(state, fr_lua_declare_translator);
+    lua_setfield(state, -2, "translator");
+}
+
+/* A second registry reference to the same value, under a key nothing else can
+   reuse. Holding the reference rather than the slot number is what makes a
+   rollback restore the right closure: by the time one is needed the original
+   slot may already have been freed and handed to an unrelated luaL_ref. */
+static int hold_second_reference(lua_State *state, int reference) {
+    if (reference == LUA_NOREF) return LUA_NOREF;
+    lua_rawgeti(state, LUA_REGISTRYINDEX, reference);
+    return luaL_ref(state, LUA_REGISTRYINDEX);
+}
+
+static void release_reference(lua_State *state, int reference) {
+    if (reference != LUA_NOREF) luaL_unref(state, LUA_REGISTRYINDEX, reference);
+}
+
+/* lua_declare_resolver replaces resolver_callback while the chunk is still
+   running, so a chunk that declared one and then failed has to put back what
+   it displaced; every other outcome just drops the spare reference. */
+static void settle_resolver_callback(lua_State *state, int chunk_succeeded, int backup) {
+    if (!chunk_succeeded && chunk_declared_resolver) {
+        release_reference(state, resolver_callback);
+        resolver_callback = backup;
+        return;
+    }
+    release_reference(state, backup);
+}
+
+int fr_lua_declare_chunk_begin(lua_State *state) {
+    int backup = hold_second_reference(state, resolver_callback);
+    chunk_state_clear();
+    return backup;
+}
+
+void fr_lua_declare_chunk_end(lua_State *state, int succeeded, int backup) {
+    resolver_declared = succeeded ? chunk_declared_resolver : 0;
+    settle_resolver_callback(state, succeeded, backup);
+    chunk_state_clear();
+}
+
+void fr_lua_declare_set_registry(fr_registry *registry) {
+    registering_into = registry;
+}
+
+fr_registry *fr_lua_registering_registry(void) {
+    return registering_into;
+}
+
+void fr_lua_declare_reset(void) {
+    resolver_callback = LUA_NOREF;
+    resolver_declared = 0;
+    for (size_t index = 0; index < resolver_env_count; index++) free(resolver_env[index]);
+    free(resolver_env);
+    resolver_env = NULL;
+    resolver_env_count = 0;
+    for (size_t index = 0; index < plugin_slot_count; index++) {
+        free(plugin_slots[index]->capability);
+        free(plugin_slots[index]->part_of);
+        for (size_t d = 0; d < plugin_slots[index]->depends_on_count; d++) {
+            free(plugin_slots[index]->depends_on[d]);
+        }
+        free(plugin_slots[index]->depends_on);
+        for (size_t e = 0; e < plugin_slots[index]->env_count; e++) {
+            free(plugin_slots[index]->env[e]);
+        }
+        free(plugin_slots[index]->env);
+        fr_lua_declare_free_migrate_strings(plugin_slots[index]);
+    }
+    for (size_t index = 0; index < plugin_slots_allocated; index++) free(plugin_slots[index]);
+    free(plugin_slots);
+    plugin_slots = NULL;
+    plugin_slot_capacity = 0;
+    plugin_slots_allocated = 0;
+    plugin_slot_count = 0;
+    registering_into = NULL;
+}
+
+void fr_lua_declare_install_config_surface(lua_State *state) {
+    lua_pushcfunction(state, lua_declare_language);
+    lua_setfield(state, -2, "language");
+    lua_pushcfunction(state, lua_declare_source);
+    lua_setfield(state, -2, "source");
+}
+
+void fr_lua_declare_set_resolver_env(void) {
+    fr_lua_verbs_set_declared_env((const char *const *) resolver_env, resolver_env_count);
+}
+
+int fr_lua_declare_resolver_callback(void) {
+    return resolver_callback;
+}
