@@ -82,8 +82,10 @@ local function create_draft(request, title)
   return tonumber(id), problem
 end
 
+--- @implNote a draft that is changed without naming its tag loses it, measured 2026-12-22.
 local function change(request, id, attempt, fields)
-  local _, problem = call(request, attempt, append({ "--method", "PATCH", release_path(request, id), "--silent" }, fields))
+  local _, problem = call(request, attempt, append({ "--method", "PATCH", release_path(request, id), "--silent",
+                                                     "-f", "tag_name=" .. request.tag }, fields))
   return problem
 end
 

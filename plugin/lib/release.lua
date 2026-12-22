@@ -184,6 +184,16 @@ local function problem_with_publishing(request, release)
   end
 end
 
+--- @implNote GitHub answers 422 to all but one of the hosts that publish one draft in the same second.
+local function is_published_by_now(request, release)
+  local looks = 0
+  return look_until(request, function() return api.read(request, release.id) end, function(current)
+    looks = looks + 1
+    if current ~= nil and not current.isDraft then return true end
+    if looks >= SETTLING_LOOKS then return false end
+  end)
+end
+
 local function make_public(request, release)
   local current, problem = still_there(request, release)
   if problem ~= nil or not current.isDraft then return problem end
@@ -195,7 +205,8 @@ local function make_public(request, release)
     fields[#fields + 1] = "-f"
     fields[#fields + 1] = "body=" .. leftovers.without_mark(current.notes)
   end
-  return api.change(request, release.id, 'publish ' .. named(request), fields)
+  problem = api.change(request, release.id, 'publish ' .. named(request), fields)
+  return problem ~= nil and not is_published_by_now(request, release) and problem or nil
 end
 
 --- Green means that the release answering under the tag holds these files.
