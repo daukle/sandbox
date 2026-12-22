@@ -3,9 +3,9 @@ bad=0; round=0
 while [ "$round" -lt "$ROUNDS" ]; do
   tag=three-hosts-proof-$((FIRST + round))
   echo "== $tag"
-  echo "releases with this tag: $(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name == "'"$tag"'") | .id' | wc -l)"
-  gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
-    --jq '"draft \(.isDraft)", (.assets[] | "\(.name) \(.digest) [\(.label)]")' > release.txt || echo "no release"
+  gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name == "'"$tag"'")
+    | "release \(.id) draft \(.draft)", (.assets[] | "\(.name) \(.digest) [\(.label)]")' > release.txt
+  echo "releases with this tag: $(grep -c "^release " release.txt)"
   cat release.txt
   green=0; red=0; lost=0; guarded=0
   for result in result/"$tag".*.result; do
@@ -20,7 +20,7 @@ while [ "$round" -lt "$ROUNDS" ]; do
     fi
   done
   files=$(grep -c "sha256:" release.txt)
-  echo "$tag: green $green red $red guarded $guarded lost $lost files $files" | tee -a "$GITHUB_STEP_SUMMARY"
+  echo "$tag: green $green red $red guarded $guarded lost $lost files $files, $(grep "^release " release.txt | tr "\n" " ")" | tee -a "$GITHUB_STEP_SUMMARY"
   case $EXPECT in
     complete) [ "$green $lost $files" = "3 0 3" ] || bad=1 ;;
     guard) [ "$guarded" -ge 1 ] && [ "$lost" -eq 0 ] && [ "$red" -eq "$guarded" ] || bad=1 ;;

@@ -111,8 +111,12 @@ local function remove_asset(request, asset)
   return problem
 end
 
---- @implNote GitHub refuses a name another host took since the look, but not in words that say whose
---- it is, and the listing may lag behind by a second or two.
+--- @implNote GitHub answers 422 for a name another host took since the look, and 404 while it is
+--- still taking that upload. Neither says whose it is, and the listing may lag a second or two.
+local function may_be_taken(refused)
+  return refused:find("HTTP 422", 1, true) ~= nil or refused:find("HTTP 404", 1, true) ~= nil
+end
+
 local function who_took_it(request, release, file)
   local _, taken = look_until(request, function(found)
     local current = with_id(found, release.id)
@@ -129,7 +133,7 @@ local function upload_one(request, release, file)
   local _, refused = call(request, 'upload "' .. file.name .. '"',
                           { "--method", "POST", upload_url(request, release, file), "--input", file.path,
                             "--header", "Content-Type: application/octet-stream", "--silent" })
-  if refused == nil or refused:find("HTTP 422", 1, true) == nil then return refused end
+  if refused == nil or not may_be_taken(refused) then return refused end
   return who_took_it(request, release, file) or refused
 end
 
