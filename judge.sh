@@ -21,6 +21,8 @@ while [ "$round" -lt "$ROUNDS" ]; do
   done
   files=$(grep -c "sha256:" release.txt)
   echo "$tag: green $green red $red guarded $guarded lost $lost files $files, $(grep "^release " release.txt | tr "\n" " ")" | tee -a "$GITHUB_STEP_SUMMARY"
+  public=$(grep -c "^release .* draft false" release.txt); releases=$(grep -c "^release " release.txt)
+  [ "$EXPECT" = nothing ] || [ "$public $releases" = "1 1" ] || bad=1
   case $EXPECT in
     complete) [ "$green $lost $files" = "3 0 3" ] || bad=1 ;;
     guard) [ "$guarded" -ge 1 ] && [ "$lost" -eq 0 ] && [ "$red" -eq "$guarded" ] || bad=1 ;;

@@ -36,6 +36,5 @@ jobs:
     uses: ./.github/workflows/publish.yml
     with:
       runners: ${{ needs.hosts.outputs.runners }}
-      build: 'fixture:pack'
       dispatch: 'daukle/sandbox:proof-dispatched.yml@three-hosts-proof'
       dry_run: ${{ inputs.dry_run }}

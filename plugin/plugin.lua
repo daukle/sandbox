@@ -187,10 +187,11 @@ daukle.publisher{
                                           context.project .. " " .. context.version)
     local each, once = files_of(context)
     local step = step_of_the_run()
-    local token = token_of(name, config)
+    local token = step ~= "check" and token_of(name, config) or nil
 
-    if step == nil or step == "upload" then digest_each(each) end
-    if step == nil or step == "close" then digest_each(once) end
+    if step ~= "open" and step ~= "close" then digest_each(each) end
+    if step ~= "open" and step ~= "upload" then digest_each(once) end
+    if step == "check" then return end
     raise(release.publish{ gh = gh_for(context, token), repo = repo, tag = tag, notes = notes, step = step,
                            host = context.host.os .. " " .. context.host.arch, files = each, once = once })
   end,
