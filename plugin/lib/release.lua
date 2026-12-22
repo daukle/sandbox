@@ -1,11 +1,12 @@
 --- Publishes files to one GitHub release that several hosts may be publishing to at once. Answers a
 --- problem instead of raising, and is handed `gh` as { run, parse, pause }, so a test can do both.
+--- @implNote speaks to the API by release id, because `gh release` finds a release by its tag and
+--- picks any of them while several hosts each have a draft.
 
 local LOOKS = 20
-local DELIVERIES = 2
 
 local FIELDS = '{id, title: (.name // ""), isDraft: .draft, assets: [.assets[]'
-               .. ' | {name, label: (.label // ""), digest: (.digest // "")}]}'
+               .. ' | {id, name, label: (.label // ""), digest: (.digest // "")}]}'
 
 local HOST_SYSTEMS = { windows = true, linux = true, macos = true }
 
@@ -14,34 +15,34 @@ local function append(argv, values)
   return argv
 end
 
-local function run(request, argv)
-  local result = request.gh.run(argv)
-  if result.code == 0 then return result end
-  return nil, "gh " .. argv[1] .. " " .. argv[2] .. " exited with code " .. result.code .. ": " .. result.stderr
+local function call(request, attempt, arguments)
+  local result = request.gh.run(append({ "api" }, arguments))
+  if result.code == 0 then return result.stdout end
+  return nil, "could not " .. attempt .. " on " .. request.repo .. ". " .. result.stderr
 end
 
-local function run_on_release(request, command, arguments)
-  local _, problem = run(request, append({ "release", command, request.tag, "--repo", request.repo }, arguments))
-  return problem
-end
+local function releases_path(request) return "repos/" .. request.repo .. "/releases" end
+
+local function release_path(request, id) return string.format("%s/%d", releases_path(request), id) end
+
+local function asset_path(request, id) return string.format("%s/assets/%d", releases_path(request), id) end
 
 local function quoted(text) return '"' .. text:gsub('[\\"]', "\\%0") .. '"' end
 
-local function oldest_first(left, right)
+local function kept_first(left, right)
   if left.isDraft ~= right.isDraft then return right.isDraft end
   return left.id < right.id
 end
 
---- Every release of the tag, the published one first and then the drafts by age.
---- @implNote `gh release view` answers one of them, and not always the same one.
+--- Every release of the tag. The first is the one all hosts use: the published one, else the oldest.
 local function look(request)
   local filter = ".[] | select(.tag_name == " .. quoted(request.tag) .. ") | " .. FIELDS .. " | tojson"
-  local result, problem = run(request, { "api", "--paginate", "repos/" .. request.repo .. "/releases?per_page=100",
-                                         "--jq", filter })
+  local lines, problem = call(request, "list the releases",
+                              { "--paginate", releases_path(request) .. "?per_page=100", "--jq", filter })
   if problem ~= nil then return nil, problem end
   local found = {}
-  for line in result.stdout:gmatch("[^\r\n]+") do found[#found + 1] = request.gh.parse(line) end
-  table.sort(found, oldest_first)
+  for line in lines:gmatch("[^\r\n]+") do found[#found + 1] = request.gh.parse(line) end
+  table.sort(found, kept_first)
   return found
 end
 
@@ -57,54 +58,21 @@ local function look_until(request, answered)
   return nil, problem
 end
 
---- The title of a draft this host is about to publish. A draft without it is held back by a person
---- or by the step `open`, and is never published here.
-local function own_title(request) return request.tag .. " (" .. request.host .. ")" end
-
-local function is_own_draft(request, release)
-  return release.isDraft and release.title == own_title(request)
-end
-
-local function several(request, found)
-  return #found .. ' releases carry the tag "' .. request.tag .. '", and a file can be on only one of them.'
-         .. ' Delete the ones that are not wanted'
-end
-
-local function api_on_release(request, method, release, fields)
-  local argv = { "api", "--method", method, "repos/" .. request.repo .. "/releases/" .. release.id, "--silent" }
-  local _, problem = run(request, append(argv, fields))
-  return problem
-end
-
---- A draft left by an earlier run may hold files other hosts uploaded, so only an empty one goes.
-local function may_be_removed(request, release)
-  return is_own_draft(request, release) and (request.has_created or #release.assets == 0)
-end
-
-local function remove_surplus_drafts(request, found)
-  for index = 2, #found do
-    if may_be_removed(request, found[index]) then api_on_release(request, "DELETE", found[index], {}) end
+local function with_id(list, id)
+  for _, one in ipairs(list) do
+    if one.id == id then return one end
   end
-end
-
---- @implNote GitHub publishes two releases under one tag when both are asked for in the same second,
---- measured 2026-12-22. So hosts create empty drafts, all keep the oldest, and one host publishes it.
-local function agree_on_one(request)
-  return look_until(request, function(found)
-    if #found == 1 then return found[1] end
-    remove_surplus_drafts(request, found)
-    return nil, #found == 0 and 'release "' .. request.tag .. '" is gone' or several(request, found)
-  end)
 end
 
 local function is_owner(text)
   return text == "all hosts" or HOST_SYSTEMS[text:match("^(%l+) [%w_]+$")] == true
 end
 
-local function owner_in(asset, name)
+--- The owner in `<name> (<owner>)`, which labels a file and titles a draft a host is to publish.
+local function owner_in(text, name)
   local prefix = name .. " ("
-  if asset.label:sub(1, #prefix) ~= prefix or asset.label:sub(-1) ~= ")" then return nil end
-  local owner = asset.label:sub(#prefix + 1, -2)
+  if text:sub(1, #prefix) ~= prefix or text:sub(-1) ~= ")" then return nil end
+  local owner = text:sub(#prefix + 1, -2)
   return is_owner(owner) and owner or nil
 end
 
@@ -112,14 +80,14 @@ end
 --- "b.c.jar", measured 2026-12-22.
 local function asset_of(release, file)
   for _, asset in ipairs(release.assets) do
-    if asset.name == file.name or owner_in(asset, file.name) ~= nil then return asset end
+    if asset.name == file.name or owner_in(asset.label, file.name) ~= nil then return asset end
   end
 end
 
 local function taken_by_another(request, release, files)
   for _, file in ipairs(files) do
     local asset = asset_of(release, file)
-    local owner = asset ~= nil and owner_in(asset, file.name) or nil
+    local owner = asset ~= nil and owner_in(asset.label, file.name) or nil
     if owner ~= nil and owner ~= file.owner then
       return '"' .. file.name .. '" from ' .. file.owner .. ' would replace the one ' .. owner
              .. ' uploaded to release "' .. request.tag .. '". Give each host its own name, with {os} and'
@@ -128,38 +96,50 @@ local function taken_by_another(request, release, files)
   end
 end
 
-local function split_by_presence(release, files)
-  local new, present = {}, {}
-  for _, file in ipairs(files) do
-    local list = asset_of(release, file) == nil and new or present
-    list[#list + 1] = file
-  end
-  return new, present
+local function encoded(text)
+  return (text:gsub("[^%w%-%._~]", function(byte) return string.format("%%%02X", byte:byte()) end))
 end
 
-local function labelled(files)
-  local arguments = {}
-  for index, file in ipairs(files) do
-    arguments[index] = file.path .. "#" .. file.name .. " (" .. file.owner .. ")"
-  end
-  return arguments
+local function upload_url(request, release, file)
+  return "https://uploads.github.com/" .. release_path(request, release.id) .. "/assets?name=" .. encoded(file.name)
+         .. "&label=" .. encoded(file.name .. " (" .. file.owner .. ")")
 end
 
-local function send(request, files, flags)
-  if #files == 0 then return nil end
-  local problem = run_on_release(request, "upload", append(flags, labelled(files)))
-  if problem == nil then return nil end
-  local found = look(request)
-  return found ~= nil and #found > 0 and taken_by_another(request, found[1], files) or problem
+local function remove_asset(request, asset)
+  local _, problem = call(request, 'replace "' .. asset.name .. '"',
+                          { "--method", "DELETE", asset_path(request, asset.id), "--silent" })
+  return problem
 end
 
---- @implNote --clobber goes only to a file this host may replace. Without it GitHub itself refuses
---- a name taken since the look, which no look of ours could close.
+--- @implNote GitHub refuses a name another host took since the look, but not in words that say whose
+--- it is, and the listing may lag behind by a second or two.
+local function who_took_it(request, release, file)
+  local _, taken = look_until(request, function(found)
+    local current = with_id(found, release.id)
+    local by = current ~= nil and taken_by_another(request, current, { file }) or nil
+    return by ~= nil or nil, by
+  end)
+  return taken
+end
+
+local function upload_one(request, release, file)
+  local present = asset_of(release, file)
+  local problem = present ~= nil and remove_asset(request, present) or nil
+  if problem ~= nil then return problem end
+  local _, refused = call(request, 'upload "' .. file.name .. '"',
+                          { "--method", "POST", upload_url(request, release, file), "--input", file.path,
+                            "--header", "Content-Type: application/octet-stream", "--silent" })
+  if refused == nil or refused:find("HTTP 422", 1, true) == nil then return refused end
+  return who_took_it(request, release, file) or refused
+end
+
 local function upload(request, release, files)
   local problem = taken_by_another(request, release, files)
   if problem ~= nil then return problem end
-  local new, present = split_by_presence(release, files)
-  return send(request, new, {}) or send(request, present, { "--clobber" })
+  for _, file in ipairs(files) do
+    problem = upload_one(request, release, file)
+    if problem ~= nil then return problem end
+  end
 end
 
 local function difference(request, release, files)
@@ -168,89 +148,111 @@ local function difference(request, release, files)
     local reported = asset == nil and "no such file" or asset.digest == "" and "no digest" or asset.digest
     if reported ~= "sha256:" .. file.digest then
       return 'release "' .. request.tag .. '" does not hold "' .. file.name .. '" as this host has it: GitHub'
-             .. ' reports ' .. reported .. ', the local file is sha256:' .. file.digest, asset == nil
+             .. ' reports ' .. reported .. ', the local file is sha256:' .. file.digest
     end
   end
 end
 
---- Answers a problem, and whether a file is missing altogether, which another upload can mend.
-local function verify(request, files)
-  local is_missing = false
+local function verify(request, release, files)
   local _, problem = look_until(request, function(found)
-    if #found == 0 then return nil, 'release "' .. request.tag .. '" is gone after the upload' end
-    local taken = taken_by_another(request, found[1], files)
+    local current = with_id(found, release.id)
+    if current == nil then return nil, 'release "' .. request.tag .. '" is gone after the upload' end
+    local taken = taken_by_another(request, current, files)
     if taken ~= nil then return false, taken end
-    local differs
-    differs, is_missing = difference(request, found[1], files)
+    local differs = difference(request, current, files)
     if differs == nil then return true end
     return nil, differs
   end)
-  return problem, is_missing
+  return problem
 end
 
---- @implNote gh finds the release by its tag, so an upload can still land in the draft of a host that
---- arrived a moment ago and removes it again. The file is then missing, and is sent once more.
-local function deliver(request, files)
-  local release, problem, is_missing
-  for _ = 1, DELIVERIES do
-    release, problem = agree_on_one(request)
-    if release == nil then return nil, problem end
-    problem = upload(request, release, files)
-    if problem ~= nil then return nil, problem end
-    problem, is_missing = verify(request, files)
-    if problem == nil then return release end
-    if not is_missing then return nil, problem end
-  end
-  return nil, problem
+local function deliver(request, release, files)
+  return upload(request, release, files) or verify(request, release, files)
+end
+
+--- Answers when the listing shows the release published, and no second one beside it.
+local function confirm_published(request, release)
+  local _, problem = look_until(request, function(found)
+    if found[2] ~= nil and not found[2].isDraft then
+      return false, 'two published releases carry the tag "' .. request.tag .. '", and only one of them'
+                    .. ' answers. Delete the other'
+    end
+    if found[1] ~= nil and found[1].id == release.id and not found[1].isDraft then return true end
+    return nil, 'release "' .. request.tag .. '" is not published yet'
+  end)
+  return problem
 end
 
 local function publish_draft(request, release)
-  local fields = { "-F", "draft=false" }
-  if is_own_draft(request, release) then append(fields, { "-f", "name=" }) end
-  return api_on_release(request, "PATCH", release, fields)
+  local fields = { "--method", "PATCH", release_path(request, release.id), "-F", "draft=false", "--silent" }
+  if owner_in(release.title, request.tag) ~= nil then append(fields, { "-f", "name=" }) end
+  local _, problem = call(request, 'publish release "' .. request.tag .. '"', fields)
+  return problem or confirm_published(request, release)
 end
 
-local function published_twice(request)
-  local found, problem = look(request)
-  if problem ~= nil then return problem end
-  return #found > 1 and several(request, found) or nil
+local function create_draft(request, title)
+  local id, problem = call(request, 'create release "' .. request.tag .. '"',
+                           { "--method", "POST", releases_path(request), "-f", "tag_name=" .. request.tag,
+                             "-f", "name=" .. title, "-f", "body=" .. request.notes, "-F", "draft=true",
+                             "--jq", ".id" })
+  return tonumber(id), problem
 end
 
-local function create_draft(request, flags)
-  return run_on_release(request, "create", append({ "--notes", request.notes, "--draft" }, flags))
+local function remove_draft(request, id)
+  local _, problem = call(request, 'remove the second draft of "' .. request.tag .. '"',
+                          { "--method", "DELETE", release_path(request, id), "--silent" })
+  return problem
+end
+
+--- @implNote GitHub publishes two releases under one tag when both are asked for in the same second,
+--- so hosts settle on the oldest draft first. A listing that shows this host's own draft shows every
+--- older one too; an earlier listing may show neither.
+local function settle_on_a_draft(request)
+  local id, problem = create_draft(request, request.tag .. " (" .. request.host .. ")")
+  if problem ~= nil then return nil, problem end
+  local found
+  found, problem = look_until(request, function(listed)
+    if with_id(listed, id) ~= nil then return listed end
+    return nil, 'GitHub does not list the draft this host created for "' .. request.tag .. '"'
+  end)
+  if found == nil then return nil, problem end
+  if found[1].id ~= id then problem = remove_draft(request, id) end
+  return found[1], problem
+end
+
+--- A draft without a host in its title is held back by a person or by the step `open`.
+local function is_for_this_host_to_publish(request, release)
+  return release.isDraft and owner_in(release.title, request.tag) == request.host
 end
 
 local function publish_alone(request)
   local found, problem = look(request)
   if problem ~= nil then return problem end
-  if #found == 0 then
-    problem = create_draft(request, { "--title", own_title(request) })
+  local release = found[1]
+  if release == nil then
+    release, problem = settle_on_a_draft(request)
     if problem ~= nil then return problem end
-    request.has_created = true
   end
-  local release
-  release, problem = deliver(request, append(append({}, request.files), request.once))
-  if problem ~= nil then return problem end
-  if not is_own_draft(request, release) then return nil end
-  return publish_draft(request, release) or published_twice(request)
-end
-
-local function already_published(request)
-  return 'release "' .. request.tag .. '" is already published, and a step changes only a draft'
+  problem = deliver(request, release, append(append({}, request.files), request.once))
+  if problem ~= nil or not is_for_this_host_to_publish(request, release) then return problem end
+  return publish_draft(request, release)
 end
 
 local function held_draft(request)
   local found, problem = look(request)
   if problem ~= nil then return nil, problem end
-  if #found > 0 and not found[1].isDraft then return nil, already_published(request) end
-  if #found > 1 then return nil, several(request, found) end
+  if found[1] ~= nil and not found[1].isDraft then
+    return nil, 'release "' .. request.tag .. '" is already published, and a step changes only a draft'
+  end
   return found[1]
 end
 
 local function open(request)
   local draft, problem = held_draft(request)
   if draft ~= nil or problem ~= nil then return problem end
-  return create_draft(request, {})
+  local _
+  _, problem = create_draft(request, "")
+  return problem
 end
 
 local function add_to_the_draft(request, files)
@@ -259,8 +261,7 @@ local function add_to_the_draft(request, files)
   if draft == nil then
     return nil, 'there is no release "' .. request.tag .. '": run the step "open" first'
   end
-  if #files == 0 then return draft end
-  return deliver(request, files)
+  return draft, deliver(request, draft, files)
 end
 
 local function upload_step(request)
