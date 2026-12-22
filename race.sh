@@ -14,9 +14,20 @@ project() {
   sed -e "s/@TAG@/$1/" -e "s/greeter-{os}-{arch}.txt/$entry/" -e '/^once/d' daukle.toml > "$2/daukle.toml"
 }
 
-project warm-up warm-up
-sed -i.bak 's#daukle/sandbox"#daukle/no-such-repository-probe"#' warm-up/daukle.toml
-(cd warm-up && GITHUB_TOKEN=not-a-real-token "$root/daukle" publish > /dev/null 2>&1)
+if [ "${1:-}" = warm-up ]; then
+  project warm-up warm-up
+  sed -i.bak 's#daukle/sandbox"#daukle/no-such-repository-probe"#' warm-up/daukle.toml
+  (cd warm-up && GITHUB_TOKEN=not-a-real-token "$root/daukle" publish > /dev/null 2>&1)
+  mkdir -p ready; echo ready > ready/ready
+  exit 0
+fi
+
+START=
+while [ -z "$START" ]; do
+  START=$(GH_TOKEN=$GITHUB_TOKEN gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" \
+    --jq '[.artifacts[] | select(.name | startswith("ready-")) | .created_at | fromdateiso8601] | if length == 3 then max + 30 else empty end')
+  [ -n "$START" ] || sleep 5
+done
 
 round=0
 while [ "$round" -lt "$ROUNDS" ]; do

@@ -183,8 +183,6 @@ daukle.publisher{
 
     local tag = substitute_version(optional_publish_string(name, config, "tag", "{version}"),
                                    context.version)
-    -- gh opens an editor when a release is created with no body, which in CI is
-    -- a job that hangs rather than one that fails, so there is always a note.
     local notes = optional_publish_string(name, config, "notes",
                                           context.project .. " " .. context.version)
     local each, once = files_of(context)
