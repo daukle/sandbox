@@ -1,0 +1,19 @@
+name: Proof lag
+on:
+  push:
+    branches: [three-hosts-proof]
+  workflow_dispatch:
+    inputs:
+      first: { required: true }
+      trials: { default: '12' }
+permissions: {}
+jobs:
+  lag:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: python3 lag.py
+        env: { GH_TOKEN: "${{ github.token }}", FIRST: "${{ inputs.first }}", TRIALS: "${{ inputs.trials }}" }
