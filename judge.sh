@@ -3,6 +3,7 @@ bad=0; round=0
 while [ "$round" -lt "$ROUNDS" ]; do
   tag=three-hosts-proof-$((FIRST + round))
   echo "== $tag"
+  echo "releases with this tag: $(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name == "'"$tag"'") | .id' | wc -l)"
   gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
     --jq '"draft \(.isDraft)", (.assets[] | "\(.name) \(.digest) [\(.label)]")' > release.txt || echo "no release"
   cat release.txt

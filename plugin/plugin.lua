@@ -194,6 +194,6 @@ daukle.publisher{
     if step == nil or step == "upload" then digest_each(each) end
     if step == nil or step == "close" then digest_each(once) end
     raise(release.publish{ gh = gh_for(context, token), repo = repo, tag = tag, notes = notes, step = step,
-                           files = each, once = once })
+                           host = context.host.os .. " " .. context.host.arch, files = each, once = once })
   end,
 }

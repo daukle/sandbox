@@ -1,8 +1,5 @@
---- Reads a list of files a manifest publishes: what each is called on the release, where it lies
---- in the project, and which host owns it there.
----
---- @implNote answers a problem instead of raising, because the sandbox has no pcall and a test
---- could not catch it.
+--- Reads a list of files a manifest publishes: name on the release, place in the project, owner.
+--- Answers a problem instead of raising, because the sandbox has no pcall for a test to catch it.
 
 local ALL_HOSTS = "all hosts"
 
@@ -57,9 +54,6 @@ local function empty_list(request)
          .. ' a release with no asset is not a publish'
 end
 
---[[ daukle never runs a shell, so a "*" reaches gh as a literal asterisk and it
-     reports a file it cannot find. The mistake is what the shape invites, so it
-     is answered here rather than by the tool. ]]
 local function glob(where, path)
   if path:find("*", 1, true) == nil then return nil end
   return where .. ' holds "' .. path .. '", and there are no globs here: daukle runs no shell, so spell'
